@@ -11,7 +11,7 @@ on:
       - 'CMakeLists.txt'
       - 'idf_component.yml'
       - '.github/workflows/*.yml'
-    tags-ignore:
+    tags:
       - 'v*'
   pull_request:
     branches:
@@ -159,19 +159,20 @@ jobs:
             IDF_CMD="idf.py -D MICROPY_BOARD=$BOARD_NAME -D USER_C_MODULES=${{ github.workspace }}/micropython.cmake -B build-$BUILD_TARGET -D EXTRA_COMPONENT_DIRS=${{ github.workspace }}"
           fi
           if [ -n "${CUSTOM_MODEL}" ]; then
-            echo "FW_NAME=${CUSTOM_MODEL}" >> $GITHUB_ENV
+            FW_NAME="${CUSTOM_MODEL}"
             FINAL_CMD="${IDF_CMD} -D MICROPY_CUSTOM_MODEL=${CUSTOM_MODEL} build"
           else
-            echo "FW_NAME=${BUILD_TARGET}" >> $GITHUB_ENV
+            FW_NAME="${BUILD_TARGET}"
             FINAL_CMD="${IDF_CMD} build"
           fi
+          echo "FW_NAME=${FW_NAME}" >> $GITHUB_ENV
           make USER_C_MODULES=${{ github.workspace }}/micropython.cmake BOARD=$BOARD_NAME submodules
           echo "Running command: $FINAL_CMD"
           eval $FINAL_CMD
           cd ~/micropython/ports/esp32/build-${BUILD_TARGET}
           python ../makeimg.py sdkconfig bootloader/bootloader.bin partition_table/partition-table.bin micropython.bin firmware.bin micropython.uf2
           mkdir -p ~/artifacts
-          mv ~/micropython/ports/esp32/build-${BUILD_TARGET}/firmware.bin ~/artifacts/firmware.bin
+          mv ~/micropython/ports/esp32/build-${BUILD_TARGET}/firmware.bin ~/artifacts/firmware-${MPY_RELEASE}-${FW_NAME}.bin
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v7
@@ -179,3 +180,38 @@ jobs:
           name: firmware-${{ env.FW_NAME }}
           path: ~/artifacts/**
           retention-days: 5
+
+  # Publish the firmware of all boards when a version tag is pushed. The message of the tag becomes the release notes
+  publish-release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: firmware-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          MPY_RELEASE=$(gh api repos/micropython/micropython/releases/latest --jq .tag_name)
+          # The checkout does not keep the message of the tag
+          git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          git tag -l --format='%(contents:body)' "$TAG" > notes.md
+          ls -l release-assets
+          gh release create "$TAG" release-assets/*.bin \
+            --title "$TAG, MicroPython $MPY_RELEASE" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag
