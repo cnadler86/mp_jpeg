@@ -1,10 +1,10 @@
 #include "py/runtime.h"
 #include "py/obj.h"
-// #include "py/objarray.h"
 #include "esp_jpeg_common.h"
 #include "esp_jpeg_dec.h"
 #include "esp_jpeg_enc.h"
-#include "py/mphal.h" 
+#include "esp_jpeg_version.h"
+#include "sdkconfig.h"
 
 // Helper functions
 static int jpeg_get_format_code(const char *format_str) {
@@ -39,12 +39,19 @@ static int jpeg_get_rotation_code(int rotation) {
     } else if (rotation == 270) {
         return JPEG_ROTATE_270D;
     } else {
-        mp_printf(&mp_plat_print, "Rotation %i invalid. Using default rotation 0\n", rotation);
-        return JPEG_ROTATE_0D;
+        mp_raise_ValueError(MP_ERROR_TEXT("rotation must be 0, 90, 180 or 270"));
     }
 }
 
-static void jpeg_err_to_mp_exception(jpeg_error_t err, const char *msg) {
+// The driver stores resolutions as uint16_t
+static uint16_t jpeg_get_resolution(mp_int_t value) {
+    if (value < 0 || value > UINT16_MAX) {
+        mp_raise_ValueError(MP_ERROR_TEXT("width or height out of range"));
+    }
+    return (uint16_t)value;
+}
+
+static __attribute__((noreturn)) void jpeg_err_to_mp_exception(jpeg_error_t err, const char *msg) {
     switch (err) {
         case JPEG_ERR_OK:
             mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT(msg));
@@ -85,12 +92,16 @@ typedef struct _jpeg_decoder_obj_t {
     jpeg_dec_io_t io;
     jpeg_dec_config_t config;
     jpeg_dec_header_info_t out_info;
+    mp_obj_t jpeg_data;  // input of the current round, referenced so that its address is not reused meanwhile
+    uint8_t *outbuf;     // output buffer of decode(), allocated on first use
+    int outbuf_size;     // allocated size of outbuf
+    int block_size;      // output size of a block, or of the image without block mode. The last block can be smaller
     int block_pos;       // position of the current block
-    int block_counts;    // total number of blocks
+    int block_counts;    // total number of blocks, 0 if there is no parsed image
     bool return_bytes;   // whether to return bytes or a memoryview
 } jpeg_decoder_obj_t;
 
-// Consturctor function for the JPEG decoder object
+// Constructor function for the JPEG decoder object
 static mp_obj_t jpeg_decoder_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_rotation, MP_ARG_KW_ONLY | MP_ARG_INT, {.u_int = 0} },
@@ -107,28 +118,27 @@ static mp_obj_t jpeg_decoder_make_new(const mp_obj_type_t *type, size_t n_args, 
     mp_arg_parse_all_kw_array(n_args, n_kw, args, MP_ARRAY_SIZE(allowed_args), allowed_args, parsed_args);
     
     jpeg_decoder_obj_t *self = mp_obj_malloc_with_finaliser(jpeg_decoder_obj_t, &mp_jpeg_decoder_type);
-    self->io.outbuf = NULL;
-    self->io.out_size = 0;
+    // Set everything the finaliser uses before anything can raise
+    self->handle = NULL;
+    self->outbuf = NULL;
+    self->outbuf_size = 0;
+    self->block_size = 0;
     self->block_pos = 0;
     self->block_counts = 0;
-    self->handle = NULL;
+    self->jpeg_data = mp_const_none;
+    memset(&self->io, 0, sizeof(self->io));
 
     self->config = (jpeg_dec_config_t)DEFAULT_JPEG_DEC_CONFIG();
     self->config.block_enable = parsed_args[ARG_block].u_bool;
-    if (parsed_args[ARG_rotation].u_obj != mp_const_none) {
-        self->config.rotate = jpeg_get_rotation_code(parsed_args[ARG_rotation].u_int);
-    }
+    self->config.rotate = jpeg_get_rotation_code(parsed_args[ARG_rotation].u_int);
     if (parsed_args[ARG_pixel_format].u_obj != mp_const_none) {
         self->config.output_type = jpeg_get_format_code(mp_obj_str_get_str(parsed_args[ARG_pixel_format].u_obj));
     }
-    if (parsed_args[ARG_scale_width].u_int > 0 && parsed_args[ARG_scale_height].u_int > 0) {
-        self->config.scale.width = parsed_args[ARG_scale_width].u_int;
-        self->config.scale.height = parsed_args[ARG_scale_height].u_int;
-    }
-    if (parsed_args[ARG_clipper_width].u_int > 0 && parsed_args[ARG_clipper_height].u_int > 0) {
-        self->config.clipper.width = parsed_args[ARG_clipper_width].u_int;
-        self->config.clipper.height = parsed_args[ARG_clipper_height].u_int;
-    }
+    // 0 disables scaling or clipping in that direction
+    self->config.scale.width = jpeg_get_resolution(parsed_args[ARG_scale_width].u_int);
+    self->config.scale.height = jpeg_get_resolution(parsed_args[ARG_scale_height].u_int);
+    self->config.clipper.width = jpeg_get_resolution(parsed_args[ARG_clipper_width].u_int);
+    self->config.clipper.height = jpeg_get_resolution(parsed_args[ARG_clipper_height].u_int);
 
     if (self->config.block_enable) {
         if (self->config.rotate != JPEG_ROTATE_0D) {
@@ -142,61 +152,78 @@ static mp_obj_t jpeg_decoder_make_new(const mp_obj_type_t *type, size_t n_args, 
         }
     }
 
-    if (parsed_args[ARG_return_bytes].u_bool) {
-        self->return_bytes = true;
-    } else {
-        self->return_bytes = false;
-    }
+    self->return_bytes = parsed_args[ARG_return_bytes].u_bool;
 
     jpeg_error_t ret = jpeg_dec_open(&self->config, &self->handle);
     if (ret != JPEG_ERR_OK) {
         jpeg_err_to_mp_exception(ret, "Failed to initialize JPEG decoder object");
     }
-    
-    memset(&self->io, 0, sizeof(jpeg_dec_io_t));
     return MP_OBJ_FROM_PTR(self);
 }
 
-static jpeg_decoder_obj_t* jpeg_decoder_prepare(mp_obj_t self_in, mp_obj_t jpeg_data) {
+// Forget the current image, so that the next call parses its input again
+static void jpeg_decoder_reset(jpeg_decoder_obj_t *self) {
+    self->block_pos = 0;
+    self->block_counts = 0;
+    self->jpeg_data = mp_const_none;
+}
+
+// Parse the header of the image, unless jpeg_data is the image whose blocks are being decoded.
+static jpeg_decoder_obj_t *jpeg_decoder_prepare(mp_obj_t self_in, mp_obj_t jpeg_data) {
     jpeg_decoder_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->handle == NULL) {
+        mp_raise_ValueError(MP_ERROR_TEXT("Decoder is closed"));
+    }
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(jpeg_data, &bufinfo, MP_BUFFER_READ);
 
-    jpeg_error_t ret = JPEG_ERR_OK;
-    if (self->io.inbuf != (uint8_t *)bufinfo.buf || self->io.inbuf_len != bufinfo.len || self->block_pos >= self->block_counts) {
-        self->io.inbuf = (uint8_t *)bufinfo.buf;
-        self->io.inbuf_len = bufinfo.len;
-        self->block_pos = 0;
-
-        ret = jpeg_dec_parse_header(self->handle, &self->io, &self->out_info);
-        if (ret != JPEG_ERR_OK) {
-            jpeg_err_to_mp_exception(ret, "JPEG header parsing failed");
-        }
-
-        int output_len = 0;
-        ret = jpeg_dec_get_outbuf_len(self->handle, &output_len);
-        if (ret != JPEG_ERR_OK || output_len == 0) {
-            jpeg_err_to_mp_exception(ret, "Failed to get output buffer size");
-        }
-        
-        // we want to reuse the output buffer if the size is the same
-        if (self->io.out_size != output_len) {
-            if (self->io.outbuf) {
-                jpeg_free_align(self->io.outbuf);
-            }
-            self->io.outbuf = jpeg_calloc_align(output_len, 16);
-            if (!self->io.outbuf) {
-                mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("Failed to allocate output buffer"));
-            }
-            self->io.out_size = output_len;
-        }
-        
-        ret = jpeg_dec_get_process_count(self->handle, &self->block_counts);
-        if (ret != JPEG_ERR_OK || self->block_counts == 0) {
-            jpeg_err_to_mp_exception(ret, "Failed to get process count");
-        }
+    // Blocks left to decode? Otherwise always parse: the content of the buffer can have changed
+    if (self->block_pos > 0 && self->block_pos < self->block_counts
+        && self->io.inbuf == (uint8_t *)bufinfo.buf && self->io.inbuf_len == (int)bufinfo.len) {
+        return self;
     }
+
+    // A failure below must not leave a half prepared image behind
+    jpeg_decoder_reset(self);
+    self->io.inbuf = (uint8_t *)bufinfo.buf;
+    self->io.inbuf_len = bufinfo.len;
+
+    jpeg_error_t ret = jpeg_dec_parse_header(self->handle, &self->io, &self->out_info);
+    if (ret != JPEG_ERR_OK) {
+        jpeg_err_to_mp_exception(ret, "JPEG header parsing failed");
+    }
+
+    ret = jpeg_dec_get_outbuf_len(self->handle, &self->block_size);
+    if (ret != JPEG_ERR_OK || self->block_size <= 0) {
+        jpeg_err_to_mp_exception(ret, "Failed to get output buffer size");
+    }
+
+    int block_counts = 0;
+    ret = jpeg_dec_get_process_count(self->handle, &block_counts);
+    if (ret != JPEG_ERR_OK || block_counts <= 0) {
+        jpeg_err_to_mp_exception(ret, "Failed to get process count");
+    }
+    self->block_counts = block_counts;
+    self->jpeg_data = jpeg_data;
     return self;
+}
+
+// Decode the next block (the whole image without block mode) to outbuf
+static void jpeg_decoder_process(jpeg_decoder_obj_t *self, uint8_t *outbuf) {
+    self->io.outbuf = outbuf;
+    jpeg_error_t ret = jpeg_dec_process(self->handle, &self->io);
+    if (ret != JPEG_ERR_OK) {
+        jpeg_decoder_reset(self);
+        jpeg_err_to_mp_exception(ret, "JPEG decoding failed");
+    }
+    self->block_pos++;
+    if (self->block_pos >= self->block_counts) {
+        self->jpeg_data = mp_const_none;
+    }
+}
+
+static size_t jpeg_decoder_line_size(jpeg_decoder_obj_t *self) {
+    return (size_t)self->out_info.width * (self->config.output_type == JPEG_PIXEL_FORMAT_RGB888 ? 3 : 2);
 }
 
 static mp_obj_t jpeg_decoder_get_img_info(mp_obj_t self_in, mp_obj_t jpeg_data) {
@@ -206,54 +233,15 @@ static mp_obj_t jpeg_decoder_get_img_info(mp_obj_t self_in, mp_obj_t jpeg_data) 
     mp_obj_list_append(list, mp_obj_new_int(self->out_info.height));
     if (self->config.block_enable) {
         mp_obj_list_append(list, mp_obj_new_int(self->block_counts));
-        mp_obj_list_append(list, mp_obj_new_int(self->out_info.height / self->block_counts));
+        mp_obj_list_append(list, mp_obj_new_int(self->block_size / jpeg_decoder_line_size(self)));
     }
     return list;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(jpeg_decoder_get_img_info_obj, jpeg_decoder_get_img_info);
 
-// `decode()` methods
-// static mp_obj_t jpeg_decoder_decode(mp_obj_t self_in, mp_obj_t jpeg_data) {
-//     jpeg_decoder_obj_t *self = MP_OBJ_TO_PTR(self_in);
-//     mp_buffer_info_t bufinfo;
-//     mp_get_buffer_raise(jpeg_data, &bufinfo, MP_BUFFER_READ);
-
-//     self->io.inbuf = (uint8_t *)bufinfo.buf;
-//     self->io.inbuf_len = bufinfo.len;
-
-//     jpeg_dec_header_info_t out_info;
-//     jpeg_error_t ret = jpeg_dec_parse_header(self->handle, &self->io, &out_info);
-//     if (ret != JPEG_ERR_OK) {
-//         jpeg_err_to_mp_exception(ret, "JPEG header parsing failed");
-//     }
-    
-//     int new_output_len = (self->self->config.output_type == JPEG_PIXEL_FORMAT_RGB888) ? 
-//                           (out_info.width * out_info.height * 3) : (out_info.width * out_info.height * 2);
-
-//     // If the output buffer size has changed, reallocate the buffer
-//     if (new_output_len != self->io.out_size) {
-//         if (self->io.outbuf) {
-//             jpeg_free_align(self->io.outbuf);
-//         }
-//         self->io.outbuf = jpeg_calloc_align(new_output_len, 16);
-//         if (!self->io.outbuf) {
-//             mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("Failed to allocate output buffer"));
-//         }
-//         self->io.out_size = new_output_len;
-//     }
-    
-//     ret = jpeg_dec_process(self->handle, &self->io);
-//     if (ret != JPEG_ERR_OK) {
-//         jpeg_err_to_mp_exception(ret, "JPEG decoding failed");
-//     }
-    
-//     return mp_obj_new_memoryview(MP_BUFFER_READ, self->io.out_size, self->io.outbuf);
-// }
-// static MP_DEFINE_CONST_FUN_OBJ_2(jpeg_decoder_decode_obj, jpeg_decoder_decode);
-
 // decode_into(self, jpeg_data, out_buffer, *, blocks=0) -> bool
 //
-// blocks semantics:
+// blocks semantics (only relevant in block mode):
 // - blocks=0 (default): FULL; continue from current progress until one full frame is completed
 // - blocks>0: STEP; decode up to `blocks` blocks from current progress (or finish the frame earlier)
 // - blocks<0: ValueError
@@ -263,129 +251,71 @@ static MP_DEFINE_CONST_FUN_OBJ_2(jpeg_decoder_get_img_info_obj, jpeg_decoder_get
 // - False : not finished yet (only possible when block=True and blocks>0 and remaining>blocks)
 //
 // Behavior: auto-rewind
-// - After a round is completed, calling decode_into() again with the same jpeg_data will auto-reset in prepare() and start a new round
+// - After a round is completed, the next call parses its input again and starts a new round, also with the same jpeg_data
 static mp_obj_t jpeg_decoder_decode_into(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_blocks };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_blocks, MP_ARG_KW_ONLY | MP_ARG_INT, {.u_int = 0} }, // default FULL
     };
-
     mp_arg_val_t parsed[MP_ARRAY_SIZE(allowed_args)];
-    mp_arg_parse_all(n_args - 3, pos_args + 3, kw_args,
-                     MP_ARRAY_SIZE(allowed_args), allowed_args, parsed);
-
-    mp_obj_t self_in = pos_args[0];
-    mp_obj_t jpeg_data = pos_args[1];
-    mp_obj_t out_buffer = pos_args[2];
-
-    jpeg_decoder_obj_t *self = jpeg_decoder_prepare(self_in, jpeg_data);
-
-    mp_buffer_info_t bufinfo;
-    mp_get_buffer_raise(out_buffer, &bufinfo, MP_BUFFER_WRITE);
-
-    // alignment warning (optional)
-    if (((uintptr_t)bufinfo.buf & 0x0F) != 0) {
-        mp_printf(&mp_plat_print,
-            "Warning: Buffer not 16-byte aligned, may impact DMA performance\n");
-    }
+    mp_arg_parse_all(n_args - 3, pos_args + 3, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, parsed);
 
     mp_int_t blocks = parsed[ARG_blocks].u_int;
     if (blocks < 0) {
-        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("blocks must be >= 0"));
+        mp_raise_ValueError(MP_ERROR_TEXT("blocks must be >= 0"));
     }
-
-    // --- Non-block mode: always one-shot FULL ---
-    if (!self->config.block_enable) {
-        if (bufinfo.len < (size_t)self->io.out_size) {
-            mp_raise_msg_varg(&mp_type_ValueError,
-                MP_ERROR_TEXT("Buffer too small: need %d bytes, got %d"),
-                self->io.out_size, (int)bufinfo.len);
-        }
-
-        uint8_t *orig = self->io.outbuf;
-        self->io.outbuf = (uint8_t *)bufinfo.buf;
-
-        jpeg_error_t ret = jpeg_dec_process(self->handle, &self->io);
-
-        self->io.outbuf = orig;
-
-        if (ret != JPEG_ERR_OK) {
-            jpeg_err_to_mp_exception(ret, "JPEG decoding failed");
-        }
-
-        // one-shot always completes a "round"
-        self->block_pos = self->block_counts;
-        return mp_const_true;
+    mp_buffer_info_t bufinfo;
+    mp_get_buffer_raise(pos_args[2], &bufinfo, MP_BUFFER_WRITE);
+    #if CONFIG_IDF_TARGET_ESP32S3
+    // The SIMD code of the ESP32-S3 needs an aligned output, the driver rejects anything else
+    if (((uintptr_t)bufinfo.buf & 0x0F) != 0) {
+        mp_raise_ValueError(MP_ERROR_TEXT("Buffer must be 16-byte aligned"));
     }
+    #endif
 
-    // --- Block mode ---
-    // blocks==0 => FULL (run to end), blocks>0 => step
-    mp_int_t remaining = self->block_counts - self->block_pos;
-    if (remaining <= 0) {
-        // already done for this round
-        return mp_const_true;
-    }
+    jpeg_decoder_obj_t *self = jpeg_decoder_prepare(pos_args[0], pos_args[1]);
 
-    mp_int_t todo = (blocks == 0) ? remaining : blocks;
-    if (todo > remaining) {
-        todo = remaining; // saturate
-    }
-
-    // Need full framebuffer: block_counts * blk_size
-    size_t blk_size = (size_t)self->io.out_size;
-    size_t need = (size_t)self->block_counts * blk_size;
+    // The last block can be smaller than the others, so use the size of the image
+    size_t need = jpeg_decoder_line_size(self) * self->out_info.height;
     if (bufinfo.len < need) {
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("Framebuffer too small: need %d bytes, got %d"),
+        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("Buffer too small: need %d bytes, got %d"),
             (int)need, (int)bufinfo.len);
     }
 
-    uint8_t *base = (uint8_t *)bufinfo.buf;
-    uint8_t *orig = self->io.outbuf;
-
-    for (mp_int_t i = 0; i < todo; i++) {
-        mp_int_t idx = self->block_pos; // current block index
-        self->io.outbuf = base + ((size_t)idx * blk_size);
-
-        jpeg_error_t ret = jpeg_dec_process(self->handle, &self->io);
-        if (ret != JPEG_ERR_OK) {
-            self->io.outbuf = orig;
-            jpeg_err_to_mp_exception(ret, "JPEG decoding failed");
-        }
-
-        self->block_pos++;
+    mp_int_t todo = self->block_counts - self->block_pos;
+    if (blocks > 0 && blocks < todo) {
+        todo = blocks;
     }
-
-    self->io.outbuf = orig;
-
-    // done for this round?
-    if (self->block_pos >= self->block_counts) {
-        return mp_const_true;
+    while (todo-- > 0) {
+        jpeg_decoder_process(self, (uint8_t *)bufinfo.buf + (size_t)self->block_pos * self->block_size);
     }
-    return mp_const_false;
+    return mp_obj_new_bool(self->block_pos >= self->block_counts);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(jpeg_decoder_decode_into_obj, 3, jpeg_decoder_decode_into);
 
-
-static mp_obj_t jpeg_decoder_decode_block(mp_obj_t self_in, mp_obj_t jpeg_data) {
+// Decode the next block, or the whole image without block mode. Starts again after the last block.
+static mp_obj_t jpeg_decoder_decode(mp_obj_t self_in, mp_obj_t jpeg_data) {
     jpeg_decoder_obj_t *self = jpeg_decoder_prepare(self_in, jpeg_data);
-    // decode the next block
-    if (self->block_pos < self->block_counts) {
-        jpeg_error_t ret = jpeg_dec_process(self->handle, &self->io);
-        if (ret != JPEG_ERR_OK) {
-            jpeg_err_to_mp_exception(ret, "JPEG decoding failed");
+
+    // Reuse the output buffer if the size is the same
+    if (self->outbuf_size != self->block_size) {
+        jpeg_free_align(self->outbuf);
+        self->outbuf_size = 0;
+        self->outbuf = jpeg_calloc_align(self->block_size, 16);
+        if (self->outbuf == NULL) {
+            mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("Failed to allocate output buffer"));
         }
-        self->block_pos++;
-        
-        if (self->return_bytes) {
-            return mp_obj_new_bytes(self->io.outbuf, self->io.out_size);
-        }
-        return mp_obj_new_memoryview(MP_BUFFER_READ, self->io.out_size, self->io.outbuf);
-    } else {
-        return mp_const_none;
-    }    
+        self->outbuf_size = self->block_size;
+    }
+
+    jpeg_decoder_process(self, self->outbuf);
+
+    if (self->return_bytes) {
+        return mp_obj_new_bytes(self->outbuf, self->io.out_size);
+    }
+    return mp_obj_new_memoryview(MP_BUFFER_READ, self->io.out_size, self->outbuf);
 }
-static MP_DEFINE_CONST_FUN_OBJ_2(jpeg_decoder_decode_block_obj, jpeg_decoder_decode_block);
+static MP_DEFINE_CONST_FUN_OBJ_2(jpeg_decoder_decode_obj, jpeg_decoder_decode);
 
 // `__del__()` method
 static mp_obj_t jpeg_decoder_del(mp_obj_t self_in) {
@@ -394,23 +324,29 @@ static mp_obj_t jpeg_decoder_del(mp_obj_t self_in) {
         jpeg_dec_close(self->handle);
         self->handle = NULL;
     }
-    if (self->io.outbuf) {
-        jpeg_free_align(self->io.outbuf);
-        self->io.outbuf = NULL;
+    if (self->outbuf) {
+        jpeg_free_align(self->outbuf);
+        self->outbuf = NULL;
+        self->outbuf_size = 0;
     }
+    jpeg_decoder_reset(self);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(jpeg_decoder_del_obj, jpeg_decoder_del);
 
+// `__exit__(exc_type, exc_value, traceback)` method
+static mp_obj_t jpeg_decoder_exit(size_t n_args, const mp_obj_t *args) {
+    return jpeg_decoder_del(args[0]);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(jpeg_decoder_exit_obj, 4, 4, jpeg_decoder_exit);
+
 static const mp_rom_map_elem_t jpeg_decoder_locals_dict_table[] = {
-    // {MP_ROM_QSTR(MP_QSTR_decode), MP_ROM_PTR(&jpeg_decoder_decode_obj)},
-    // {MP_ROM_QSTR(MP_QSTR_decode_block), MP_ROM_PTR(&jpeg_decoder_decode_block_obj)},
-    {MP_ROM_QSTR(MP_QSTR_decode), MP_ROM_PTR(&jpeg_decoder_decode_block_obj)},
+    {MP_ROM_QSTR(MP_QSTR_decode), MP_ROM_PTR(&jpeg_decoder_decode_obj)},
     {MP_ROM_QSTR(MP_QSTR_decode_into), MP_ROM_PTR(&jpeg_decoder_decode_into_obj)},
     {MP_ROM_QSTR(MP_QSTR_get_img_info), MP_ROM_PTR(&jpeg_decoder_get_img_info_obj)},
     {MP_ROM_QSTR(MP_QSTR___del__), MP_ROM_PTR(&jpeg_decoder_del_obj)},
     {MP_ROM_QSTR(MP_QSTR___enter__), MP_ROM_PTR(&mp_identity_obj)},
-    {MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&jpeg_decoder_del_obj)},
+    {MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&jpeg_decoder_exit_obj)},
 };
 
 static MP_DEFINE_CONST_DICT(jpeg_decoder_locals_dict, jpeg_decoder_locals_dict_table);
@@ -436,7 +372,29 @@ typedef struct _jpeg_encoder_obj_t {
     int workbuf_size;
 } jpeg_encoder_obj_t;
 
-// Consturctor function for the JPEG encoder object
+// Upper limit for the size of an encoded image.
+//
+// jpeg_enc_process() ignores the size of the output buffer and writes beyond its end if the JPEG is larger, so the
+// buffer has to be large enough for any content. The limits are calculated for 4:2:0 subsampling, the quantization and
+// Huffman tables of the driver and blocks with the highest possible contrast. Noise with full contrast reaches up to 63%.
+static size_t jpeg_encoder_max_size(uint16_t width, uint16_t height, int quality) {
+    static const struct { uint8_t quality; uint16_t bytes_per_100px; } limits[] = {
+        {40, 112}, {60, 136}, {70, 150}, {80, 170}, {85, 187}, {90, 212}, {95, 278}, {98, 355}, {100, 484},
+    };
+    size_t i = 0;
+    while (limits[i].quality < quality) {
+        i++;
+    }
+    // Images are encoded in units of 16x16 pixels. The header needs 623 bytes
+    uint64_t pixels = (uint64_t)((width + 15) & ~15) * ((height + 15) & ~15);
+    uint64_t size = pixels * limits[i].bytes_per_100px / 100 + 1024;
+    if (size > INT_MAX) {
+        mp_raise_ValueError(MP_ERROR_TEXT("Image too large"));
+    }
+    return (size_t)size;
+}
+
+// Constructor function for the JPEG encoder object
 static mp_obj_t jpeg_encoder_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_height, MP_ARG_REQUIRED | MP_ARG_INT, {.u_int = 0} },
@@ -450,11 +408,19 @@ static mp_obj_t jpeg_encoder_make_new(const mp_obj_type_t *type, size_t n_args, 
     mp_arg_parse_all_kw_array(n_args, n_kw, args, MP_ARRAY_SIZE(allowed_args), allowed_args, parsed_args);
 
     jpeg_encoder_obj_t *self = mp_obj_malloc_with_finaliser(jpeg_encoder_obj_t, &mp_jpeg_encoder_type);
+    // Set everything the finaliser uses before anything can raise
     self->jpeg_enc = NULL;
+    self->workbuf = NULL;
 
+    if (parsed_args[3].u_int < 1 || parsed_args[3].u_int > 100) {
+        mp_raise_ValueError(MP_ERROR_TEXT("quality must be 1 to 100"));
+    }
     self->config = (jpeg_enc_config_t)DEFAULT_JPEG_ENC_CONFIG();
-    self->config.height = parsed_args[0].u_int;
-    self->config.width = parsed_args[1].u_int;
+    self->config.height = jpeg_get_resolution(parsed_args[0].u_int);
+    self->config.width = jpeg_get_resolution(parsed_args[1].u_int);
+    if (self->config.height == 0 || self->config.width == 0) {
+        mp_raise_ValueError(MP_ERROR_TEXT("width or height out of range"));
+    }
     self->config.quality = parsed_args[3].u_int;
     self->config.rotate = jpeg_get_rotation_code(parsed_args[4].u_int);
     if (parsed_args[2].u_obj != mp_const_none) {
@@ -466,8 +432,8 @@ static mp_obj_t jpeg_encoder_make_new(const mp_obj_type_t *type, size_t n_args, 
         jpeg_err_to_mp_exception(ret, "Failed to initialize JPEG encoder object");
     }
 
-    self->workbuf_size = self->config.width * self->config.height;
-    self->workbuf = (uint8_t *)calloc(1, self->workbuf_size);
+    self->workbuf_size = jpeg_encoder_max_size(self->config.width, self->config.height, self->config.quality);
+    self->workbuf = (uint8_t *)malloc(self->workbuf_size);
     if (self->workbuf == NULL) {
         mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("Failed to allocate work buffer"));
     }
@@ -475,17 +441,42 @@ static mp_obj_t jpeg_encoder_make_new(const mp_obj_type_t *type, size_t n_args, 
     return MP_OBJ_FROM_PTR(self);
 }
 
+// Size of the raw image the encoder reads
+static size_t jpeg_encoder_input_size(const jpeg_enc_config_t *config) {
+    size_t pixels = (size_t)config->width * config->height;
+    switch (config->src_type) {
+        case JPEG_PIXEL_FORMAT_GRAY:
+            return pixels;
+        case JPEG_PIXEL_FORMAT_YCbY2YCrY2:
+            return pixels + pixels / 2;
+        case JPEG_PIXEL_FORMAT_RGB888:
+            return pixels * 3;
+        case JPEG_PIXEL_FORMAT_RGBA:
+            return pixels * 4;
+        default:
+            return pixels * 2;
+    }
+}
+
 static mp_obj_t jpeg_encoder_encode(mp_obj_t self_in, mp_obj_t img_data) {
     jpeg_encoder_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->jpeg_enc == NULL || self->workbuf == NULL) {
+        mp_raise_ValueError(MP_ERROR_TEXT("Encoder is closed"));
+    }
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(img_data, &bufinfo, MP_BUFFER_READ);
+    size_t need = jpeg_encoder_input_size(&self->config);
+    if (bufinfo.len < need) {
+        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("Image data too small: need %d bytes, got %d"),
+            (int)need, (int)bufinfo.len);
+    }
 
     jpeg_error_t ret = JPEG_ERR_OK;
     int out_len = 0;
     // encode the image
     ret = jpeg_enc_process(self->jpeg_enc, bufinfo.buf, bufinfo.len, self->workbuf, self->workbuf_size, &out_len);
     if (ret != JPEG_ERR_OK) {
-        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("JPEG encoding failed"));
+        jpeg_err_to_mp_exception(ret, "JPEG encoding failed");
     }
 
     mp_obj_t out_data = mp_obj_new_bytes(self->workbuf, out_len);
@@ -508,11 +499,17 @@ static mp_obj_t jpeg_encoder_del(mp_obj_t self_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(jpeg_encoder_del_obj, jpeg_encoder_del);
 
+// `__exit__(exc_type, exc_value, traceback)` method
+static mp_obj_t jpeg_encoder_exit(size_t n_args, const mp_obj_t *args) {
+    return jpeg_encoder_del(args[0]);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(jpeg_encoder_exit_obj, 4, 4, jpeg_encoder_exit);
+
 static const mp_rom_map_elem_t jpeg_encoder_locals_dict_table[] = {
     {MP_ROM_QSTR(MP_QSTR_encode), MP_ROM_PTR(&jpeg_encoder_encode_obj)},
     {MP_ROM_QSTR(MP_QSTR___del__), MP_ROM_PTR(&jpeg_encoder_del_obj)},
     {MP_ROM_QSTR(MP_QSTR___enter__), MP_ROM_PTR(&mp_identity_obj)},
-    {MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&jpeg_encoder_del_obj)},
+    {MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&jpeg_encoder_exit_obj)},
 };
 static MP_DEFINE_CONST_DICT(jpeg_encoder_locals_dict, jpeg_encoder_locals_dict_table);
 
@@ -524,7 +521,12 @@ MP_DEFINE_CONST_OBJ_TYPE(
     locals_dict, &jpeg_encoder_locals_dict
 );
 
-#ifndef MP_JPEG_DRIVER_VERSION
+// The macro is misspelled in the driver
+#if defined(ESP_JPEG_VERSION)
+#define MP_JPEG_DRIVER_VERSION ESP_JPEG_VERSION
+#elif defined(ESP_JPEG_VERION)
+#define MP_JPEG_DRIVER_VERSION ESP_JPEG_VERION
+#else
 #define MP_JPEG_DRIVER_VERSION "unknown"
 #endif
 

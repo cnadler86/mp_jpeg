@@ -28,15 +28,6 @@ if(EXISTS "${ESP_JPEG_MANAGED_DIR}")
         idf_component_get_property(esp_jpeg_lib espressif__esp_new_jpeg COMPONENT_LIB)
         target_link_libraries(usermod_mp_jpeg INTERFACE ${esp_jpeg_lib})
     endif()
-    
-    if(EXISTS "${ESP_JPEG_MANAGED_DIR}/idf_component.yml")
-        file(READ "${ESP_JPEG_MANAGED_DIR}/idf_component.yml" _component_yml_contents)
-        string(REGEX MATCH "version: ([0-9]+\\.[0-9]+(\\.[0-9]+)?)" _ ${_component_yml_contents})
-        if(CMAKE_MATCH_1)
-            set(MP_JPEG_DRIVER_VERSION "${CMAKE_MATCH_1}")
-            message(STATUS "Found esp_new_jpeg version: ${MP_JPEG_DRIVER_VERSION}")
-        endif()
-    endif()
 else()
     message(WARNING "esp_new_jpeg component not found at ${ESP_JPEG_MANAGED_DIR}")
 endif()
@@ -44,7 +35,6 @@ endif()
 # Module strings are not suitable for compression and may cause size increase
 target_compile_definitions(usermod_mp_jpeg INTERFACE 
     MICROPY_ROM_TEXT_COMPRESSION=0
-    $<$<BOOL:MP_JPEG_DRIVER_VERSION>:MP_JPEG_DRIVER_VERSION=\"${MP_JPEG_DRIVER_VERSION}\">
 )
 
 target_link_libraries(usermod INTERFACE usermod_mp_jpeg)

@@ -37,11 +37,12 @@ decoder = jpeg.Decoder(
 ### Parameters
 - `pixel_format`: Output pixel format.
   - Supported: `RGB565_BE`, `RGB565_LE`, `CbYCrY`, `RGB888`
-- `rotation`: `0`, `90`, `180`, `270`
+- `rotation`: `0`, `90`, `180`, `270` (the image size must be a multiple of 8)
 - `block`:
   - `False` (default): normal decode (full image per decode)
   - `True`: block decode mode (each decode produces one block; usually 8 or 16 lines per block)
   - If `block=True`: scaling/clipper/rotation are not supported (library limitation)
+  - If `block=True`: the image width and height must be multiples of 8
 - `scale_width`, `scale_height`:
   - Optional output scaling (must match JPEG constraints and be multiple of 8)
 - `clipper_width`, `clipper_height`:
@@ -49,6 +50,10 @@ decoder = jpeg.Decoder(
 - `return_bytes`:
   - `False` (default): `decode()` returns `memoryview`
   - `True`: `decode()` returns `bytes`
+
+The `memoryview` points to a buffer of the decoder. It is only valid until the next `decode()` and as long as the decoder exists: do not use it after `with jpeg.Decoder() as d:` has ended or the decoder was deleted. Use `return_bytes=True`, `bytes(...)` or `decode_into()` if you want to keep the picture.
+
+Only baseline JPEGs are supported, progressive JPEGs raise a `ValueError`.
 
 ---
 
@@ -75,9 +80,14 @@ img_or_block = decoder.decode(jpeg_data)
 ```
 
 - If `block=False`: returns the full decoded frame
-- If `block=True`: returns the next decoded block (full width, height = 8 or 16 lines)
-- When block decoding is finished:
-  - returns `None`
+- If `block=True`: returns the next decoded block (full width, height = 8 or 16 lines). The last block is smaller if the image height is not a multiple of the block height.
+- After the last block, the next call starts again with the first block. So take the number of blocks from `get_img_info()`:
+
+```python
+width, height, blocks, block_height = decoder.get_img_info(jpeg_data)
+for i in range(blocks):
+    block = decoder.decode(jpeg_data)
+```
 
 This API is useful when you want the raw block bytes/memoryview and handle placement/output yourself.
 
@@ -117,10 +127,11 @@ the decoder will automatically restart (rewind) and decode again.
 This simplifies animation loops (you control whether to call again or switch to the next frame at a higher level).
 
 ### Buffer requirements
+- On the ESP32-S3 the buffer must be 16-byte aligned, otherwise a `ValueError` is raised. A `bytearray` always is, a slice of a `memoryview` might not be.
 - If `block=False`:
   - `out_buffer` must be at least the full decoded frame size
 - If `block=True`:
-  - `out_buffer` must be large enough to hold the **full frame** (because the module writes each block into the correct offset automatically)
+  - `out_buffer` must be large enough to hold the **full frame**, `width * height * bytes_per_pixel` (because the module writes each block into the correct offset automatically)
 
 ### Practical guide
 #### 1) Choose pixel format and size the framebuffer
@@ -196,7 +207,7 @@ enc = jpeg.Encoder(
 ### Parameters
 - `height`, `width`: required
 - `pixel_format` (input format): supported by driver (e.g. `RGB888`, `RGB565`, `RGBA`, `YCbYCr`, `CbYCrY`, `GRAY`, etc.)
-- `quality`: 1..100
+- `quality`: 1..100. Affects the memory usage, see below
 - `rotation`: `0`, `90`, `180`, `270`
 
 ## encode(img_data)
@@ -206,6 +217,9 @@ jpeg_bytes = enc.encode(raw_image_bytes)
 ```
 
 Returns `bytes`.
+
+### Memory usage
+The driver does not check the size of its output buffer, so the encoder reserves enough memory for any picture: about 1.4 bytes per pixel for a quality up to 60, 1.7 up to 80, 2.1 up to 90, 2.8 up to 95 and 4.8 for 100. Without PSRAM, choose the quality accordingly. The memory is released by `with jpeg.Encoder(...) as e:` or when the encoder is deleted.
 
 ---
 
@@ -249,14 +263,14 @@ Use the provided `benchmark.py` (updated for the new bool-return `decode_into` A
 # Build (ESP-IDF / MicroPython external C module)
 
 ## Requirements
-- ESP-IDF: tested on 5.2 / 5.3 / 5.4
-- MicroPython: tested around v1.24
-- ESP JPEG library: `espressif/esp_new_jpeg`
+- ESP-IDF: tested on 5.5.4
+- MicroPython: tested on v1.29.0
+- ESP JPEG library: `espressif/esp_new_jpeg` 1.0.2 or newer
 
 Add dependency in `idf_component.yml` (example):
 ```yaml
 dependencies:
-  espressif/esp_new_jpeg: "^1.0.0"
+  espressif/esp_new_jpeg: "^1.0.2"
 ```
 
 ## Build
@@ -267,6 +281,12 @@ cd micropython/ports/esp32
 make USER_C_MODULES=../../../../mp_jpeg/micropython.cmake BOARD=<Your-Board> clean
 make USER_C_MODULES=../../../../mp_jpeg/micropython.cmake BOARD=<Your-Board> submodules
 make USER_C_MODULES=../../../../mp_jpeg/micropython.cmake BOARD=<Your-Board> all
+```
+
+## Test
+`tests/esp32_test.py` tests the module on the board. It creates its own test images:
+```sh
+mpremote run tests/esp32_test.py
 ```
 
 ---
