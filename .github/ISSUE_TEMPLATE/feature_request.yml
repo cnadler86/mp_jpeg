@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest an enhancement for mp_jpeg
+labels:
+  - enhancement
+assignees:
+  - cnadler86
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary / Motivation
+      description: What enhancement would you like and what problem does it solve?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected behavior or API changes.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add any other context, benchmarks, or references.
+    validations:
+      required: false
