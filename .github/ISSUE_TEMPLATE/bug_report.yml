@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a bug in mp_jpeg
+labels:
+  - bug
+assignees:
+  - cnadler86
+body:
+  - type: checkboxes
+    id: prechecks
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I checked the README and searched existing issues.
+          required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board / ESP32 chip
+      description: Specify the chip/board and whether PSRAM is available.
+      placeholder: "e.g. ESP32, ESP32-S3, ESP32-C3, ESP32-P4, PSRAM yes/no"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Please provide jpeg.version(), MicroPython version, and ESP-IDF version.
+      placeholder: "e.g. jpeg.version() ..., MicroPython v1.29.0, ESP-IDF v5.5.4"
+    validations:
+      required: true
+  - type: dropdown
+    id: build_type
+    attributes:
+      label: Build type
+      options:
+        - Precompiled firmware from Releases
+        - Self-compiled
+    validations:
+      required: true
+  - type: dropdown
+    id: feature
+    attributes:
+      label: Affected feature
+      options:
+        - Decoder (full frame)
+        - Block decoder
+        - decode_into()
+        - Encoder
+        - Build / Integration
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug & expected behavior
+      description: Include pixel format, rotation, scaling, or image dimensions if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal code to reproduce
+      description: Share the smallest script that reproduces the issue.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Serial output / traceback / crash log
+      description: Paste any relevant serial output, traceback, or crash log.
+      render: text
+    validations:
+      required: false
